@@ -1,0 +1,468 @@
+# you are talking: APK 自動ビルド(この1ファイルだけで、プロジェクトの生成からAPK作成まで全部やります)
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Androidプロジェクトを生成(通話サービス込み)
+        run: |
+          set -e
+          cat > package.json <<'YATEOF'
+          {
+            "name": "yat-android",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "9.2.0",
+              "@capacitor/cli": "8.7.1",
+              "@capacitor/core": "9.2.0"
+            }
+          }
+          YATEOF
+          cat > capacitor.config.json <<'YATEOF'
+          {
+            "appId": "com.youaretalking.app",
+            "appName": "you are talking",
+            "webDir": "www",
+            "server": { "url": "https://node.tail3099fd.ts.net/", "cleartext": false },
+            "android": { "allowMixedContent": false }
+          }
+          YATEOF
+          mkdir -p www
+          cat > www/index.html <<'YATEOF'
+          <!doctype html><meta charset="utf-8"><title>you are talking</title><body style="font-family:sans-serif;padding:2em">サーバーに接続できません。ネットワークを確認して、アプリを開き直してください。</body>
+          YATEOF
+          npm install --no-audit --no-fund
+          npx cap add android
+          J=android/app/src/main/java/com/youaretalking/app
+          cat > $J/CallService.java <<'YATEOF'
+          package com.youaretalking.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.media.AudioAttributes;
+          import android.media.AudioFocusRequest;
+          import android.media.AudioManager;
+          import android.net.wifi.WifiManager;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+
+          import androidx.core.app.NotificationCompat;
+
+          /**
+           * 通話中だけ動かす常駐サービス(フォアグラウンドサービス・マイク用)。
+           * 通知を出して、アプリを閉じる/画面を消す/他のアプリを開いても、OSにプロセスを止められにくくする。
+           * あわせて、CPU と Wi-Fi が眠らないようにロックを持つ(通話が終わる/サービスが止まったら離す)。
+           */
+          public class CallService extends Service {
+              static final String CHANNEL = "call";
+              static final int NOTIFICATION_ID = 1;
+              /** 通話中か(MainActivity の「戻る」で、通話中は閉じずに裏へ回すために見る) */
+              static volatile boolean active = false;
+
+              private PowerManager.WakeLock cpuLock;
+              private WifiManager.WifiLock wifiLock;
+              private AudioManager audioManager;
+              private AudioFocusRequest focusRequest; // API 26+
+              private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
+                  // 通話は他の音(通知音など)に取られても止めない。何もしない。
+              };
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  String title = intent != null ? intent.getStringExtra("title") : null;
+                  if (title == null || title.isEmpty()) title = "通話中";
+
+                  createChannel();
+                  Intent open = new Intent(this, MainActivity.class);
+                  open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  PendingIntent pending = PendingIntent.getActivity(
+                          this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+                  Notification notification = new NotificationCompat.Builder(this, CHANNEL)
+                          .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+                          .setContentTitle("通話中")
+                          .setContentText(title + "(押すと戻ります)")
+                          .setContentIntent(pending)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                          .setCategory(NotificationCompat.CATEGORY_CALL)
+                          .setPriority(NotificationCompat.PRIORITY_LOW)
+                          .build();
+
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                          type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+                          startForeground(NOTIFICATION_ID, notification, type);
+                      } else {
+                          startForeground(NOTIFICATION_ID, notification);
+                      }
+                  } catch (Exception e) {
+                      // マイクの許可が無い・裏から始めようとした、など。通話は続けられないので、サービスは止める
+                      active = false;
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+
+                  active = true;
+                  acquireLocks();
+                  requestAudioFocus();
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  active = false;
+                  releaseLocks();
+                  abandonAudioFocus();
+                  super.onDestroy();
+              }
+
+              private void createChannel() {
+                  if (Build.VERSION.SDK_INT < 26) return;
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (nm == null || nm.getNotificationChannel(CHANNEL) != null) return;
+                  NotificationChannel ch = new NotificationChannel(CHANNEL, "通話中", NotificationManager.IMPORTANCE_LOW);
+                  ch.setDescription("通話の間だけ出す通知です(押すと通話に戻ります)");
+                  ch.setShowBadge(false);
+                  nm.createNotificationChannel(ch);
+              }
+
+              private void acquireLocks() {
+                  try {
+                      if (cpuLock == null) {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "youaretalking:call");
+                          cpuLock.setReferenceCounted(false);
+                      }
+                      if (!cpuLock.isHeld()) cpuLock.acquire();
+                  } catch (Exception ignored) { /* 取れなくても通話は続ける */ }
+                  try {
+                      if (wifiLock == null) {
+                          WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                          int mode = Build.VERSION.SDK_INT >= 29
+                                  ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                  : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                          wifiLock = wm.createWifiLock(mode, "youaretalking:call");
+                          wifiLock.setReferenceCounted(false);
+                      }
+                      if (!wifiLock.isHeld()) wifiLock.acquire();
+                  } catch (Exception ignored) { /* 同上 */ }
+              }
+
+              /** 通話の間は音声フォーカスを持つ(音楽アプリ等にマイク/スピーカーを横取りされにくくする) */
+              private void requestAudioFocus() {
+                  try {
+                      audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                      if (audioManager == null) return;
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          if (focusRequest == null) {
+                              AudioAttributes attrs = new AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                      .build();
+                              focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                                      .setAudioAttributes(attrs)
+                                      .setOnAudioFocusChangeListener(focusListener)
+                                      .build();
+                          }
+                          audioManager.requestAudioFocus(focusRequest);
+                      } else {
+                          audioManager.requestAudioFocus(focusListener,
+                                  AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN);
+                      }
+                  } catch (Exception ignored) { /* 取れなくても通話は続ける */ }
+              }
+
+              private void abandonAudioFocus() {
+                  try {
+                      if (audioManager == null) return;
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          if (focusRequest != null) audioManager.abandonAudioFocusRequest(focusRequest);
+                      } else {
+                          audioManager.abandonAudioFocus(focusListener);
+                      }
+                  } catch (Exception ignored) { }
+              }
+
+              private void releaseLocks() {
+                  try { if (cpuLock != null && cpuLock.isHeld()) cpuLock.release(); } catch (Exception ignored) { }
+                  try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception ignored) { }
+              }
+          }
+          YATEOF
+          cat > $J/CallServicePlugin.java <<'YATEOF'
+          package com.youaretalking.app;
+
+          import android.Manifest;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.PowerManager;
+          import android.provider.Settings;
+
+          import androidx.core.content.ContextCompat;
+
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          /**
+           * 画面(call.js)から、通話の開始・終了を知らせるための橋。
+           *   window.Capacitor.Plugins.CallService.start({ title: '会話の名前' })
+           *   window.Capacitor.Plugins.CallService.stop()
+           */
+          @CapacitorPlugin(name = "CallService")
+          public class CallServicePlugin extends Plugin {
+
+              @PluginMethod
+              public void start(PluginCall call) {
+                  Context ctx = getContext();
+                  if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      call.reject("マイクの許可がありません");
+                      return;
+                  }
+                  Intent intent = new Intent(ctx, CallService.class);
+                  intent.putExtra("title", call.getString("title", "通話中"));
+                  try {
+                      ContextCompat.startForegroundService(ctx, intent);
+                  } catch (Exception e) {
+                      call.reject("常駐を始められません: " + e.getMessage());
+                      return;
+                  }
+                  askBattery(ctx);
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void stop(PluginCall call) {
+                  Context ctx = getContext();
+                  ctx.stopService(new Intent(ctx, CallService.class));
+                  call.resolve();
+              }
+
+              /** 電池の最適化から外すかを聞く(OSに眠らされにくくなる)。許可されるまで、1日1回まで通話開始時に出す */
+              private void askBattery(Context ctx) {
+                  try {
+                      SharedPreferences sp = ctx.getSharedPreferences("youaretalking", Context.MODE_PRIVATE);
+                      PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                      if (pm.isIgnoringBatteryOptimizations(ctx.getPackageName())) return;
+                      long now = System.currentTimeMillis();
+                      if (now - sp.getLong("askedBatteryAt", 0L) < 24L * 60 * 60 * 1000) return;
+                      sp.edit().putLong("askedBatteryAt", now).apply();
+                      Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                              Uri.parse("package:" + ctx.getPackageName()));
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      ctx.startActivity(i);
+                  } catch (Exception ignored) { /* 開けなくても通話は続ける */ }
+              }
+          }
+          YATEOF
+          cat > $J/MainActivity.java <<'YATEOF'
+          package com.youaretalking.app;
+
+          import android.Manifest;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.webkit.WebView;
+
+          import androidx.activity.OnBackPressedCallback;
+          import androidx.core.app.ActivityCompat;
+
+          import com.getcapacitor.BridgeActivity;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(CallServicePlugin.class); // super.onCreate より前に登録する
+                  super.onCreate(savedInstanceState);
+
+                  // 通話に要る許可は、最初に頼んでおく(通話の途中で聞かれないように)
+                  List<String> need = new ArrayList<>();
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.RECORD_AUDIO);
+                  }
+                  if (Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.POST_NOTIFICATIONS);
+                  }
+                  if (!need.isEmpty()) {
+                      ActivityCompat.requestPermissions(this, need.toArray(new String[0]), 1001);
+                  }
+
+                  WebView web = getBridge().getWebView();
+                  web.getSettings().setMediaPlaybackRequiresUserGesture(false); // 通話の音を、タップなしで鳴らせるように
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      // 画面が消えた/裏に回った時も、通話の本体(レンダラ)の優先度を下げない
+                      web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+                  }
+
+                  // 通話中に「戻る」で一番手前まで戻ったら、アプリを閉じずに裏へ回す(閉じると画面ごと消えて通話が切れる)
+                  getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                      @Override
+                      public void handleOnBackPressed() {
+                          WebView w = getBridge().getWebView();
+                          if (CallService.active && !w.canGoBack()) {
+                              moveTaskToBack(true);
+                          } else {
+                              setEnabled(false);
+                              getOnBackPressedDispatcher().onBackPressed();
+                              setEnabled(true);
+                          }
+                      }
+                  });
+              }
+
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Runnable keepAlive = this::keepWebViewAlive;
+
+              @Override
+              public void onPause() {
+                  super.onPause();
+                  keepWebViewAliveSoon();
+              }
+
+              @Override
+              public void onStop() {
+                  super.onStop();
+                  keepWebViewAliveSoon();
+              }
+
+              /** 通話中は、裏に回っても・画面が消えても、画面(WebView)のJS・タイマー・通信を止めない */
+              private void keepWebViewAliveSoon() {
+                  if (!CallService.active) return;
+                  keepWebViewAlive();
+                  // OSの「見えなくなった」通知のあとにもう一度かけ直す
+                  handler.removeCallbacks(keepAlive);
+                  handler.postDelayed(keepAlive, 300);
+                  handler.postDelayed(keepAlive, 2000);
+              }
+
+              private void keepWebViewAlive() {
+                  if (!CallService.active || getBridge() == null) return;
+                  WebView w = getBridge().getWebView();
+                  if (w == null) return;
+                  w.onResume();
+                  w.resumeTimers();
+              }
+
+              @Override
+              public void onDestroy() {
+                  handler.removeCallbacksAndMessages(null);
+                  super.onDestroy();
+              }
+          }
+          YATEOF
+          cat > android/app/src/main/AndroidManifest.xml <<'YATEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:supportsRtl="true"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
+                      android:name=".MainActivity"
+                      android:label="@string/title_activity_main"
+                      android:theme="@style/AppTheme.NoActionBarLaunch"
+                      android:launchMode="singleTask"
+                      android:exported="true">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+
+                  </activity>
+
+                  <!-- 通話の間だけ動かす常駐サービス(マイク+相手の声の再生) -->
+                  <service
+                      android:name=".CallService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone|mediaPlayback" />
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.fileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths"></meta-data>
+                  </provider>
+              </application>
+
+              <!-- Permissions -->
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+              <!-- マイク・カメラが無い端末でも入れられるように(必須にしない) -->
+              <uses-feature android:name="android.hardware.microphone" android:required="false" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+          </manifest>
+          YATEOF
+          sed -i 's/versionCode 1/versionCode 2/; s/versionName "1.0"/versionName "1.1"/' android/app/build.gradle
+
+      - name: Android SDK ライセンス同意
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: APKをビルド
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: you-are-talking-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
