@@ -297,7 +297,24 @@ jobs:
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
+          import android.app.DownloadManager;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.net.Uri;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.CookieManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.URLUtil;
           import android.webkit.WebView;
+          import android.widget.Toast;
+
+          import org.json.JSONObject;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
 
           import androidx.activity.OnBackPressedCallback;
           import androidx.core.app.ActivityCompat;
@@ -318,6 +335,10 @@ jobs:
                   if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                       need.add(Manifest.permission.RECORD_AUDIO);
                   }
+                  if (Build.VERSION.SDK_INT <= 28
+                          && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.WRITE_EXTERNAL_STORAGE); // 古いAndroidでファイルを保存するのに要る
+                  }
                   if (Build.VERSION.SDK_INT >= 33
                           && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                       need.add(Manifest.permission.POST_NOTIFICATIONS);
@@ -333,6 +354,22 @@ jobs:
                       web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
                   }
 
+                  // ファイルのダウンロード(WebViewは何もしないと、ダウンロードできない)
+                  web.addJavascriptInterface(new BlobSaver(), "YatAndroid");
+                  web.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+                      try {
+                          if (url.startsWith("blob:")) {
+                              downloadBlob(web, url, mimeType, contentDisposition);
+                          } else if (url.startsWith("data:")) {
+                              new BlobSaver().save(url, mimeType, URLUtil.guessFileName(url, contentDisposition, mimeType));
+                          } else {
+                              downloadHttp(url, userAgent, contentDisposition, mimeType);
+                          }
+                      } catch (Exception e) {
+                          Toast.makeText(this, "ダウンロードできませんでした", Toast.LENGTH_LONG).show();
+                      }
+                  });
+
                   // 通話中に「戻る」で一番手前まで戻ったら、アプリを閉じずに裏へ回す(閉じると画面ごと消えて通話が切れる)
                   getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
                       @Override
@@ -347,6 +384,73 @@ jobs:
                           }
                       }
                   });
+              }
+
+              /** 普通のURL(https://...)のファイルは、OSのダウンロード機能に任せる(ログインのCookieも付ける) */
+              private void downloadHttp(String url, String userAgent, String contentDisposition, String mimeType) {
+                  String name = URLUtil.guessFileName(url, contentDisposition, mimeType);
+                  DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                  String cookie = CookieManager.getInstance().getCookie(url);
+                  if (cookie != null) req.addRequestHeader("Cookie", cookie);
+                  if (userAgent != null) req.addRequestHeader("User-Agent", userAgent);
+                  if (mimeType != null && !mimeType.isEmpty()) req.setMimeType(mimeType);
+                  req.setTitle(name);
+                  req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                  req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
+                  DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                  dm.enqueue(req);
+                  Toast.makeText(this, "ダウンロードを始めました: " + name, Toast.LENGTH_SHORT).show();
+              }
+
+              /** blob: のファイルは、画面側のJSで中身を読み出して、アプリに渡して保存する */
+              private void downloadBlob(WebView web, String url, String mimeType, String contentDisposition) {
+                  String name = URLUtil.guessFileName(url, contentDisposition, mimeType);
+                  String js = "(function(){var x=new XMLHttpRequest();x.open('GET'," + JSONObject.quote(url) + ",true);"
+                          + "x.responseType='blob';x.onload=function(){var r=new FileReader();"
+                          + "r.onloadend=function(){YatAndroid.save(r.result," + JSONObject.quote(mimeType == null ? "" : mimeType)
+                          + "," + JSONObject.quote(name) + ");};r.readAsDataURL(x.response);};"
+                          + "x.onerror=function(){YatAndroid.fail();};x.send();})();";
+                  web.evaluateJavascript(js, null);
+              }
+
+              /** 画面から渡されたファイルの中身(data URL)を、「ダウンロード」フォルダに保存する */
+              private class BlobSaver {
+                  @JavascriptInterface
+                  public void save(String dataUrl, String mimeType, String name) {
+                      try {
+                          int comma = dataUrl.indexOf(',');
+                          byte[] bytes = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT);
+                          if (mimeType == null || mimeType.isEmpty()) mimeType = "application/octet-stream";
+                          if (Build.VERSION.SDK_INT >= 29) {
+                              ContentValues cv = new ContentValues();
+                              cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                              cv.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                              cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                              Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                              try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                                  os.write(bytes);
+                              }
+                          } else {
+                              File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                              dir.mkdirs();
+                              try (FileOutputStream os = new FileOutputStream(new File(dir, name))) {
+                                  os.write(bytes);
+                              }
+                          }
+                          toast("ダウンロードしました: " + name + "(「ダウンロード」フォルダ)");
+                      } catch (Exception e) {
+                          toast("ダウンロードできませんでした");
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void fail() {
+                      toast("ダウンロードできませんでした");
+                  }
+
+                  private void toast(String msg) {
+                      runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+                  }
               }
 
               private final Handler handler = new Handler(Looper.getMainLooper());
@@ -444,6 +548,7 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
               <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
               <!-- マイク・カメラが無い端末でも入れられるように(必須にしない) -->
@@ -451,7 +556,7 @@ jobs:
               <uses-feature android:name="android.hardware.camera" android:required="false" />
           </manifest>
           YATEOF
-          sed -i 's/versionCode 1/versionCode 2/; s/versionName "1.0"/versionName "1.1"/' android/app/build.gradle
+          sed -i 's/versionCode 1/versionCode 3/; s/versionName "1.0"/versionName "1.2"/' android/app/build.gradle
 
       - name: Android SDK ライセンス同意
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
